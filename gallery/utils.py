@@ -795,15 +795,59 @@ def auto_sync_new_image_to_personal_links(gallery_image, new_face_embeddings=Non
 
 
 import re
+import time
+import gc
 import requests
 import zipfile
 import os
+from collections import deque
 from django.core.files import File
 from config import VALID_IMAGE_EXTENSIONS
 
 import uuid
 import shutil
 import gdown
+
+_GDRIVE_ALLOWED_MIME_TYPES = {
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/bmp',
+    'image/x-ms-bmp',
+}
+
+
+def _is_allowed_gdrive_file(filename, mime_type=''):
+    """Allow only supported photo formats and ZIP archives; reject videos, RAWs, PDFs, etc."""
+    ext = os.path.splitext(filename or '')[1].lower()
+    mime = (mime_type or '').lower().split(';')[0].strip()
+    if ext:
+        return ext in VALID_IMAGE_EXTENSIONS or ext == '.zip'
+    return mime in _GDRIVE_ALLOWED_MIME_TYPES or mime == 'application/zip'
+
+
+def _is_valid_downloaded_payload(file_path):
+    """Verify downloaded file is a real image or ZIP archive (never an HTML error page)."""
+    if not os.path.exists(file_path) or os.path.getsize(file_path) <= 100:
+        return False
+    if zipfile.is_zipfile(file_path):
+        return True
+    try:
+        from PIL import Image
+        with Image.open(file_path) as probe_img:
+            probe_img.verify()
+        return True
+    except Exception:
+        return False
+
+
+def _save_stream_to_file(response, output_path):
+    with open(output_path, 'wb') as f:
+        for chunk in response.iter_content(65536):
+            if chunk:
+                f.write(chunk)
+
 
 def extract_gdrive_id(url):
     # Regex to find file or folder ID in typical sharing URL formats
@@ -824,76 +868,98 @@ def get_gdrive_session():
 def download_gdrive_file(file_id, output_path, api_key=None):
     session = get_gdrive_session()
 
-    # 1. Super-Fast Google Global CDN direct endpoint (< 0.5s, no 403 blocks, no rate limits)
-    # Trying =s0 (full original resolution) and standard CDN endpoint
+    # 1. Super-Fast Google Global CDN direct endpoint (< 0.5s for images)
     for cdn_url in [f"https://lh3.googleusercontent.com/d/{file_id}=s0", f"https://lh3.googleusercontent.com/d/{file_id}"]:
         try:
-            r = session.get(cdn_url, stream=True, timeout=20)
-            content_type = r.headers.get('Content-Type', '').lower()
-            if r.status_code == 200 and 'image' in content_type:
-                with open(output_path, 'wb') as f:
-                    for chunk in r.iter_content(65536):
-                        if chunk:
-                            f.write(chunk)
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
-                    return True
+            with session.get(cdn_url, stream=True, timeout=15) as r:
+                content_type = r.headers.get('Content-Type', '').lower()
+                if r.status_code == 200 and 'image' in content_type:
+                    _save_stream_to_file(r, output_path)
+                    if _is_valid_downloaded_payload(output_path):
+                        return True
         except Exception as e:
             print(f"[GDrive] CDN download error for {file_id}: {e}")
 
-    # 2. Try direct web export URL with stream
+    # 2. Official Google Drive API v3 media endpoint (reliable fallback for ZIPs, large files, or CDN rate limits)
+    if api_key:
+        api_dl_url = f"https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&key={api_key}"
+        for attempt in range(2):
+            try:
+                with session.get(api_dl_url, stream=True, timeout=25) as r:
+                    content_type = r.headers.get('Content-Type', '').lower()
+                    if r.status_code == 200 and 'text/html' not in content_type and 'application/json' not in content_type:
+                        _save_stream_to_file(r, output_path)
+                        if _is_valid_downloaded_payload(output_path):
+                            return True
+                    elif r.status_code in (429, 500, 502, 503, 504) and attempt < 1:
+                        time.sleep(0.5)
+                        continue
+                    break
+            except Exception as e:
+                if attempt < 1:
+                    time.sleep(0.5)
+                else:
+                    print(f"[GDrive] API media download error for {file_id}: {e}")
+
+    # 3. Direct web export URL with stream & modern confirmation handling
     try:
-        api_dl_url = f"https://drive.google.com/uc?export=download&id={file_id}"
-        r = session.get(api_dl_url, stream=True, timeout=25)
-        content_type = r.headers.get('Content-Type', '').lower()
-        if r.status_code == 200 and 'text/html' not in content_type:
-            with open(output_path, 'wb') as f:
-                for chunk in r.iter_content(65536):
-                    if chunk:
-                        f.write(chunk)
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
-                return True
+        export_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+        with session.get(export_url, stream=True, timeout=25) as r:
+            content_type = r.headers.get('Content-Type', '').lower()
+            if r.status_code == 200 and 'text/html' not in content_type:
+                _save_stream_to_file(r, output_path)
+                if _is_valid_downloaded_payload(output_path):
+                    return True
     except Exception:
         pass
 
-    # 3. Fallback with session and confirmation token (for large files or ZIPs)
+    # 4. Session + confirmation token / drive.usercontent.google.com fallback (for large files or ZIPs)
     try:
-        URL = "https://docs.google.com/uc?export=download"
-        response = session.get(URL, params={'id': file_id}, stream=True, timeout=30)
+        base_uc_url = "https://docs.google.com/uc?export=download"
+        response = session.get(base_uc_url, params={'id': file_id}, stream=True, timeout=30)
 
-        token = None
-        for key, value in session.cookies.items():
-            if key.startswith('download_warning'):
-                token = value
-                break
-        if not token and response.status_code == 200:
-            match = re.search(r'confirm=([0-9A-Za-z_]+)', response.text)
-            if match:
-                token = match.group(1)
-
-        if token:
-            response = session.get(URL, params={'id': file_id, 'confirm': token}, stream=True, timeout=30)
+        content_type = response.headers.get('Content-Type', '').lower()
+        if response.status_code == 200 and 'text/html' in content_type:
+            html_body = response.text
+            token = None
+            for key, value in session.cookies.items():
+                if key.startswith('download_warning'):
+                    token = value
+                    break
+            if not token:
+                match = re.search(r'confirm=([0-9A-Za-z_]+)', html_body)
+                if match:
+                    token = match.group(1)
+            uuid_match = re.search(r'name="uuid"\s+value="([^"]+)"', html_body)
+            if 'drive.usercontent.google.com' in html_body or uuid_match:
+                params = {'id': file_id, 'export': 'download', 'confirm': token or 't'}
+                if uuid_match:
+                    params['uuid'] = uuid_match.group(1)
+                response = session.get("https://drive.usercontent.google.com/download", params=params, stream=True, timeout=30)
+            elif token:
+                response = session.get(base_uc_url, params={'id': file_id, 'confirm': token}, stream=True, timeout=30)
 
         content_type = response.headers.get('Content-Type', '').lower()
         if response.status_code == 200 and 'text/html' not in content_type:
-            with open(output_path, "wb") as f:
-                for chunk in response.iter_content(65536):
-                    if chunk:
-                        f.write(chunk)
-            
-            if os.path.exists(output_path) and os.path.getsize(output_path) > 100:
-                print(f"[DEBUG] Successfully downloaded {file_id} via session fallback.")
+            _save_stream_to_file(response, output_path)
+            if _is_valid_downloaded_payload(output_path):
                 return True
     except Exception as e:
         print(f"[DEBUG] Session token fallback error for {file_id}: {e}")
 
-    # 4. Fallback to gdown
+    # 5. Fallback to gdown
     try:
         res = gdown.download(id=file_id, output=output_path, quiet=True)
-        if res and os.path.exists(output_path) and os.path.getsize(output_path) > 100:
+        if res and _is_valid_downloaded_payload(output_path):
             return True
     except Exception as e:
         print(f"[DEBUG] gdown download failed for {file_id}: {e}")
 
+    if os.path.exists(output_path):
+        try:
+            os.remove(output_path)
+        except Exception:
+            pass
     return False
 
 from io import BytesIO
@@ -913,7 +979,7 @@ def _process_and_save_single_image(img_path, file_name, event_id):
         from django.db.models import F
         profile.__class__.objects.filter(id=profile.id).update(used_storage_mb=F('used_storage_mb') + file_size_mb)
 
-    clean_file_name = file_name
+    clean_file_name = os.path.basename(file_name)
     if clean_file_name.endswith('.tmp'):
         clean_event_name = event.name if event else "Imported"
         clean_file_name = f"{clean_event_name}_Photo_{uuid.uuid4().hex[:6]}.jpg"
@@ -955,6 +1021,7 @@ def _process_and_save_single_image(img_path, file_name, event_id):
                 del comp_io
                 # Reuse the already-downscaled image for the thumbnail
                 _save_thumbnail(img)
+                gc.collect()
             else:
                 # Thumbnail only: let the JPEG decoder downscale while decoding
                 # (draft mode), using a fraction of the memory of a full decode.
@@ -964,56 +1031,86 @@ def _process_and_save_single_image(img_path, file_name, event_id):
                 with open(img_path, 'rb') as f:
                     gallery_image.file.save(clean_file_name, File(f), save=False)
     except Exception as e:
-        print(f"[DEBUG] Fast image process fallback: {e}")
-        with open(img_path, 'rb') as f:
-            gallery_image.file.save(clean_file_name, File(f), save=False)
+        raise ValueError(f"Invalid or corrupted image '{clean_file_name}': {e}")
 
     gallery_image.save()
     return gallery_image
 
 def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=None):
     from .job_tracker import get_job, update_job
-    import cv2
-    
+
     event = None
     if event_id:
         event = Event.objects.filter(id=event_id).first()
-        
+
     temp_dir = os.path.join(settings.MEDIA_ROOT, 'temp', f"gdrive_{uuid.uuid4().hex[:8]}")
     os.makedirs(temp_dir, exist_ok=True)
-    
+
     total_faces = 0
     api_key = getattr(settings, 'GDRIVE_API_KEY', None) or os.environ.get('GDRIVE_API_KEY')
-    
+
     try:
+        extracted_id = extract_gdrive_id(url)
+        if not extracted_id:
+            raise ValueError("Could not extract a valid Google Drive file or folder ID from URL.")
+
         is_folder = "/folders/" in url or "/drive/folders/" in url or ("id=" in url and "folder" in url.lower())
+        single_file_meta = None
+
+        # Resolve `open?id=...` or ambiguous links via Drive API metadata
+        if not is_folder and api_key:
+            try:
+                meta_url = f"https://www.googleapis.com/drive/v3/files/{extracted_id}?fields=id,name,mimeType&key={api_key}"
+                meta_res = requests.get(meta_url, timeout=15).json()
+                if 'mimeType' in meta_res:
+                    if meta_res['mimeType'] == 'application/vnd.google-apps.folder':
+                        is_folder = True
+                    else:
+                        single_file_meta = meta_res
+            except Exception as meta_err:
+                print(f"[GDrive] Metadata probe warning: {meta_err}")
+
         items_to_process = []
-        
+
         if is_folder:
-            folder_id = extract_gdrive_id(url)
-            if not folder_id:
-                raise ValueError("Could not extract Google Drive folder ID from URL.")
-                
+            folder_id = extracted_id
             print(f"[GDrive] Processing folder {folder_id}...")
-            
-            # 1. Fetch file list using official Google Drive API key if available
+
+            # 1. Recursive BFS folder listing using official Google Drive API v3
             if api_key:
                 try:
-                    print("[GDrive] Querying Google Drive API for folder contents...")
-                    page_token = ""
-                    while True:
-                        api_url = f"https://www.googleapis.com/drive/v3/files?q='{folder_id}'+in+parents+and+trashed=false&key={api_key}&pageToken={page_token}&pageSize=1000&fields=nextPageToken,files(id,name,mimeType)"
-                        res = requests.get(api_url, timeout=25).json()
-                        if 'files' in res:
-                            for f in res['files']:
-                                fname = f.get('name', '')
-                                ext = os.path.splitext(fname)[1].lower()
-                                mime = f.get('mimeType', '').lower()
-                                if ext in VALID_IMAGE_EXTENSIONS or 'image/' in mime or ext == '.zip':
-                                    items_to_process.append({'id': f['id'], 'name': fname or f"{f['id']}.jpg"})
-                        if 'error' in res or not res.get('nextPageToken'):
-                            break
-                        page_token = res.get('nextPageToken')
+                    print("[GDrive] Querying Google Drive API for folder & subfolder contents...")
+                    folder_queue = deque([folder_id])
+                    visited_folders = set()
+                    max_folders_to_scan = 100
+
+                    while folder_queue and len(visited_folders) < max_folders_to_scan:
+                        curr_folder = folder_queue.popleft()
+                        if curr_folder in visited_folders:
+                            continue
+                        visited_folders.add(curr_folder)
+
+                        page_token = ""
+                        while True:
+                            api_url = (
+                                f"https://www.googleapis.com/drive/v3/files"
+                                f"?q='{curr_folder}'+in+parents+and+trashed=false"
+                                f"&key={api_key}&pageToken={page_token}&pageSize=1000"
+                                f"&fields=nextPageToken,files(id,name,mimeType)"
+                            )
+                            res = requests.get(api_url, timeout=25).json()
+                            if 'files' in res:
+                                for f in res['files']:
+                                    fname = f.get('name', '')
+                                    mime = f.get('mimeType', '').lower()
+                                    if mime == 'application/vnd.google-apps.folder':
+                                        if f['id'] not in visited_folders:
+                                            folder_queue.append(f['id'])
+                                    elif _is_allowed_gdrive_file(fname, mime):
+                                        items_to_process.append({'id': f['id'], 'name': fname or f"{f['id']}.jpg"})
+                            if 'error' in res or not res.get('nextPageToken'):
+                                break
+                            page_token = res.get('nextPageToken')
                 except Exception as api_err:
                     print(f"[GDrive] API pagination failed: {api_err}")
 
@@ -1027,18 +1124,22 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
                         for d_file in discovered:
                             if hasattr(d_file, 'id') and d_file.id:
                                 d_path = getattr(d_file, 'path', '') or ''
-                                d_ext = os.path.splitext(d_path)[1].lower()
-                                if not d_ext or d_ext in VALID_IMAGE_EXTENSIONS or d_ext == '.zip':
-                                    items_to_process.append({'id': d_file.id, 'name': os.path.basename(d_path) or f"{d_file.id}.jpg"})
+                                d_name = os.path.basename(d_path)
+                                if d_name and _is_allowed_gdrive_file(d_name):
+                                    items_to_process.append({'id': d_file.id, 'name': d_name})
                 except Exception as gd_disc_err:
                     print(f"[GDrive] gdown folder discovery failed: {gd_disc_err}")
 
         else:
             # Single file or ZIP link
-            file_id = extract_gdrive_id(url)
-            if not file_id:
-                raise ValueError("Could not extract Google Drive file ID from URL.")
-            items_to_process.append({'id': file_id, 'name': f"{file_id}.jpg"})
+            if single_file_meta:
+                sname = single_file_meta.get('name', f"{extracted_id}.jpg")
+                smime = single_file_meta.get('mimeType', '')
+                if not _is_allowed_gdrive_file(sname, smime):
+                    raise ValueError(f"Unsupported file '{sname}'. Only photos (JPG, PNG, WEBP, BMP) or ZIP archives can be imported.")
+                items_to_process.append({'id': extracted_id, 'name': sname})
+            else:
+                items_to_process.append({'id': extracted_id, 'name': f"{extracted_id}.jpg"})
 
         # High-Speed Multi-Threaded Parallel Download & Live Ingestion
         if items_to_process:
@@ -1054,12 +1155,41 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
 
             total_indexed = [0]
             processed_counter = [0]
+            skipped_counter = [0]
             counter_lock = threading.Lock()
+            storage_exceeded_event = threading.Event()
+            fatal_error = [None]
+
+            def _record_progress(new_photo_payload=None):
+                pct = int((processed_counter[0] / total_files) * 100) if total_files > 0 else 0
+                if job_id:
+                    payload = {
+                        'current': total_indexed[0],
+                        'percent': min(99, pct),
+                        'message': f"Imported {total_indexed[0]} of {total_files} photos ({pct}%)"
+                    }
+                    if new_photo_payload:
+                        payload['new_photo'] = new_photo_payload
+                    update_job(job_id, payload)
+
+            def _photo_payload(g_img):
+                return {
+                    'id': g_img.id,
+                    'url': f"/secure-media/{g_img.get_secure_thumbnail_token()}/",
+                    'full_url': f"/secure-media/{g_img.get_secure_file_token()}/",
+                    'filename': g_img.filename,
+                    'total_faces': g_img.total_faces,
+                    'preset_name': g_img.preset_name or 'original',
+                    'preset_settings': g_img.preset_settings or {},
+                }
 
             def process_one_item(item_tuple):
                 from django.db import connection
+                tmp_file_path = None
                 try:
                     idx, item = item_tuple
+                    if storage_exceeded_event.is_set():
+                        return None
                     if job_id and get_job(job_id).get('cancelled'):
                         return None
 
@@ -1070,57 +1200,55 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
                     success = download_gdrive_file(fid, tmp_file_path, api_key=api_key)
                     if not success or not os.path.exists(tmp_file_path):
                         with counter_lock:
+                            skipped_counter[0] += 1
                             processed_counter[0] += 1
-                            pct = int((processed_counter[0] / total_files) * 100)
-                            if job_id:
-                                update_job(job_id, {
-                                    'current': total_indexed[0],
-                                    'percent': min(99, pct),
-                                    'message': f"Imported {total_indexed[0]} of {total_files} photos ({pct}%)"
-                                })
+                            _record_progress()
                         return None
 
-                    # Process ZIP archive or single image
+                    # Process ZIP archive (stream only valid images; never extract videos) or single image
                     if zipfile.is_zipfile(tmp_file_path):
                         try:
-                            zip_extract_dir = os.path.join(temp_dir, f"zip_{fid}_{uuid.uuid4().hex[:4]}")
-                            with zipfile.ZipFile(tmp_file_path, 'r') as zip_ref:
-                                zip_ref.extractall(zip_extract_dir)
-                            for zroot, zdirs, zfiles in os.walk(zip_extract_dir):
-                                for zf_name in sorted(zfiles):
-                                    if zf_name.startswith('.'):
+                            with zipfile.ZipFile(tmp_file_path, 'r') as zf:
+                                for info in zf.infolist():
+                                    if storage_exceeded_event.is_set() or (job_id and get_job(job_id).get('cancelled')):
+                                        break
+                                    if info.is_dir():
+                                        continue
+                                    zf_name = os.path.basename(info.filename)
+                                    if not zf_name or zf_name.startswith('.') or '__MACOSX' in info.filename:
                                         continue
                                     zext = os.path.splitext(zf_name)[1].lower()
-                                    if zext in VALID_IMAGE_EXTENSIONS:
-                                        zimg_path = os.path.join(zroot, zf_name)
-                                        g_img = _process_and_save_single_image(zimg_path, zf_name, event_id)
+                                    if zext not in VALID_IMAGE_EXTENSIONS:
+                                        continue
+
+                                    zimg_tmp = os.path.join(temp_dir, f"z_{fid}_{uuid.uuid4().hex[:6]}{zext}")
+                                    try:
+                                        with zf.open(info, 'r') as src, open(zimg_tmp, 'wb') as dst:
+                                            shutil.copyfileobj(src, dst, length=65536)
+                                        g_img = _process_and_save_single_image(zimg_tmp, zf_name, event_id)
                                         if g_img:
                                             enqueue_image_for_ai(g_img.id, event_id)
                                             with counter_lock:
                                                 total_indexed[0] += 1
-                                                processed_counter[0] += 1
-                                                pct = int((processed_counter[0] / total_files) * 100)
-                                                if job_id:
-                                                    update_job(job_id, {
-                                                        'current': total_indexed[0],
-                                                        'percent': min(99, pct),
-                                                        'message': f"Imported {total_indexed[0]} of {total_files} photos ({pct}%)",
-                                                        'new_photo': {
-                                                            'id': g_img.id,
-                                                            'url': f"/secure-media/{g_img.get_secure_thumbnail_token()}/",
-                                                            'full_url': f"/secure-media/{g_img.get_secure_file_token()}/",
-                                                            'filename': g_img.filename,
-                                                            'total_faces': g_img.total_faces,
-                                                            'preset_name': g_img.preset_name or 'original',
-                                                            'preset_settings': g_img.preset_settings or {},
-                                                        }
-                                                    })
+                                                _record_progress(_photo_payload(g_img))
+                                    except Exception as zip_item_err:
+                                        if "Storage limit exceeded" in str(zip_item_err):
+                                            fatal_error[0] = zip_item_err
+                                            storage_exceeded_event.set()
+                                            break
+                                        print(f"[GDrive ZIP] Skipping '{zf_name}': {zip_item_err}")
+                                    finally:
+                                        if os.path.exists(zimg_tmp):
+                                            try:
+                                                os.remove(zimg_tmp)
+                                            except Exception:
+                                                pass
                         except Exception as ze:
-                            print(f"[DEBUG] Error extracting ZIP {fid}: {ze}")
+                            print(f"[DEBUG] Error reading ZIP {fid}: {ze}")
                         finally:
-                            if os.path.exists(tmp_file_path):
-                                try: os.remove(tmp_file_path)
-                                except: pass
+                            with counter_lock:
+                                processed_counter[0] += 1
+                                _record_progress()
                     else:
                         try:
                             g_img = _process_and_save_single_image(tmp_file_path, fname, event_id)
@@ -1129,43 +1257,44 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
                                 with counter_lock:
                                     total_indexed[0] += 1
                                     processed_counter[0] += 1
-                                    pct = int((processed_counter[0] / total_files) * 100)
-                                    if job_id:
-                                        update_job(job_id, {
-                                            'current': total_indexed[0],
-                                            'percent': min(99, pct),
-                                            'message': f"Imported {total_indexed[0]} of {total_files} photos ({pct}%)",
-                                            'new_photo': {
-                                                'id': g_img.id,
-                                                'url': f"/secure-media/{g_img.get_secure_thumbnail_token()}/",
-                                                'full_url': f"/secure-media/{g_img.get_secure_file_token()}/",
-                                                'filename': g_img.filename,
-                                                'total_faces': g_img.total_faces,
-                                                'preset_name': g_img.preset_name or 'original',
-                                                'preset_settings': g_img.preset_settings or {},
-                                            }
-                                        })
-                        finally:
-                            if os.path.exists(tmp_file_path):
-                                try: os.remove(tmp_file_path)
-                                except: pass
+                                    _record_progress(_photo_payload(g_img))
+                        except Exception as item_err:
+                            if "Storage limit exceeded" in str(item_err):
+                                fatal_error[0] = item_err
+                                storage_exceeded_event.set()
+                            else:
+                                print(f"[GDrive] Skipping '{fname}' ({fid}): {item_err}")
+                                with counter_lock:
+                                    skipped_counter[0] += 1
+                                    processed_counter[0] += 1
+                                    _record_progress()
                 finally:
+                    if tmp_file_path and os.path.exists(tmp_file_path):
+                        try:
+                            os.remove(tmp_file_path)
+                        except Exception:
+                            pass
                     try:
                         connection.close()
                     except Exception:
                         pass
 
-            # Parallel download workers (configurable via GDRIVE_WORKERS, default 8):
-            # provides ultra-fast concurrent downloads from Google Drive while safely managing memory.
-            max_workers = int(os.environ.get('GDRIVE_WORKERS', 8))
+            # Parallel download workers: up to 8 for draft-mode imports, capped at 4 when full-res compression is enabled
+            configured_workers = int(os.environ.get('GDRIVE_WORKERS', 8))
+            needs_comp = bool(event and event.compression_percentage and event.compression_percentage < 100)
+            worker_cap = 4 if needs_comp else 8
+            max_workers = max(1, min(configured_workers, worker_cap))
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 list(executor.map(process_one_item, enumerate(items_to_process)))
+
+            if fatal_error[0] and total_indexed[0] == 0:
+                raise fatal_error[0]
 
             final_total = total_indexed[0]
         else:
             # Fallback: full folder download via gdown when listing was not possible
             print("[GDrive] Falling back to gdown full folder download...")
-            folder_url = f"https://drive.google.com/drive/folders/{folder_id}" if is_folder else url
+            folder_url = f"https://drive.google.com/drive/folders/{extracted_id}" if is_folder else url
             if job_id:
                 update_job(job_id, {'message': 'Downloading files from Google Drive...'})
             try:
@@ -1181,7 +1310,7 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
                     raise ValueError("Could not access Google Drive folder. Please ensure the link sharing is set to 'Anyone with the link can view'.")
                 raise ValueError(f"Google Drive folder download failed: {gd_err}")
 
-            # Collect downloaded files in temp_dir
+            # Collect strictly valid image files in temp_dir (ignore videos/docs)
             candidate_images = []
             for root, dirs, files in os.walk(temp_dir):
                 for f_name in sorted(files):
@@ -1191,10 +1320,8 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
                     ext = os.path.splitext(f_name)[1].lower()
                     if ext in VALID_IMAGE_EXTENSIONS:
                         candidate_images.append((f_path, f_name))
-                    elif ext == '.tmp':
-                        test_img = cv2.imread(f_path)
-                        if test_img is not None:
-                            candidate_images.append((f_path, f_name))
+                    elif ext == '.tmp' and _is_valid_downloaded_payload(f_path):
+                        candidate_images.append((f_path, f_name))
 
             total_files = len(candidate_images)
             if total_files == 0:
@@ -1212,26 +1339,33 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
             for idx, (img_path, orig_fname) in enumerate(candidate_images):
                 if job_id and get_job(job_id).get('cancelled'):
                     break
-                g_img = _process_and_save_single_image(img_path, orig_fname, event_id)
-                if g_img:
-                    enqueue_image_for_ai(g_img.id, event_id)
-                    final_total += 1
-                    if job_id:
-                        pct = int(((idx + 1) / total_files) * 100)
-                        update_job(job_id, {
-                            'current': final_total,
-                            'percent': min(99, pct),
-                            'message': f"Imported {final_total} of {total_files} photos ({pct}%)",
-                            'new_photo': {
-                                'id': g_img.id,
-                                'url': f"/secure-media/{g_img.get_secure_thumbnail_token()}/",
-                                'full_url': f"/secure-media/{g_img.get_secure_file_token()}/",
-                                'filename': g_img.filename,
-                                'total_faces': g_img.total_faces,
-                                'preset_name': g_img.preset_name or 'original',
-                                'preset_settings': g_img.preset_settings or {},
-                            }
-                        })
+                try:
+                    g_img = _process_and_save_single_image(img_path, orig_fname, event_id)
+                    if g_img:
+                        enqueue_image_for_ai(g_img.id, event_id)
+                        final_total += 1
+                        if job_id:
+                            pct = int(((idx + 1) / total_files) * 100)
+                            update_job(job_id, {
+                                'current': final_total,
+                                'percent': min(99, pct),
+                                'message': f"Imported {final_total} of {total_files} photos ({pct}%)",
+                                'new_photo': {
+                                    'id': g_img.id,
+                                    'url': f"/secure-media/{g_img.get_secure_thumbnail_token()}/",
+                                    'full_url': f"/secure-media/{g_img.get_secure_file_token()}/",
+                                    'filename': g_img.filename,
+                                    'total_faces': g_img.total_faces,
+                                    'preset_name': g_img.preset_name or 'original',
+                                    'preset_settings': g_img.preset_settings or {},
+                                }
+                            })
+                except Exception as fallback_item_err:
+                    if "Storage limit exceeded" in str(fallback_item_err):
+                        if final_total == 0:
+                            raise fallback_item_err
+                        break
+                    print(f"[GDrive Fallback] Skipping '{orig_fname}': {fallback_item_err}")
 
     except Exception as e:
         print(f"[DEBUG] Google Drive import error: {e}")
@@ -1240,5 +1374,5 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
         # Clean up temp folder
         if os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
-            
+
     return final_total, total_faces

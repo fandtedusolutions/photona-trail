@@ -1743,20 +1743,20 @@ def gdrive_import(request):
         reset_job(job_id)
         
         def run_import():
+            from django.db import connection
             try:
                 indexed, faces = download_and_index_gdrive_link(url, event_id=target_event_id, job_id=job_id)
                 print(f"[SUCCESS] Google Drive import finished for '{target_event_name}': {indexed} images, {faces} faces indexed.")
                 
                 if indexed > 0:
-                    update_job(job_id, {
-                        'current': indexed,
-                        'percent': 99,
-                        'message': f'⚡ All {indexed} photos downloaded! Finalizing AI face albums...'
-                    })
-                    # Run AI clustering on the newly imported faces
-                    from .clustering import run_clustering_on_upload
                     re_fetched_event = Event.objects.filter(id=target_event_id).first()
-                    if re_fetched_event:
+                    if re_fetched_event and not re_fetched_event.images.filter(total_faces=-1).exists():
+                        update_job(job_id, {
+                            'current': indexed,
+                            'percent': 99,
+                            'message': f'⚡ All {indexed} photos downloaded! Finalizing AI face albums...'
+                        })
+                        from .clustering import run_clustering_on_upload
                         run_clustering_on_upload(re_fetched_event)
                         
                     update_job(job_id, {
@@ -1778,6 +1778,11 @@ def gdrive_import(request):
                     'percent': 0,
                     'message': f"Import error: {ex}"
                 })
+            finally:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
                 
         thread = threading.Thread(target=run_import)
         thread.daemon = True

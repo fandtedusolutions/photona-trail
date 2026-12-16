@@ -4435,8 +4435,14 @@
     });
     checkAiStatus();
 
+    let isImportPollInFlight = false;
+    let lastImportPercent = 0;
+
     function checkImportStatus() {
-        fetch('{% url "gallery:gdrive_import_status" event.slug %}')
+        if (isImportPollInFlight) return;
+        isImportPollInFlight = true;
+
+        fetch('{% url "gallery:gdrive_import_status" event.slug %}', { cache: 'no-store' })
         .then(res => res.json())
         .then(data => {
             const container = document.getElementById('gdriveProgressContainer');
@@ -4447,10 +4453,12 @@
             const noPhotosMsg = document.getElementById('noPhotosMessage');
 
             if (data.active) {
+                const rawPercent = Number(data.percent || 0);
+                lastImportPercent = Math.max(lastImportPercent, rawPercent);
                 if (container) container.style.display = 'block';
                 if (statusText) statusText.innerText = '⚡ ' + (data.message || 'Importing photos...');
-                if (percentText) percentText.innerText = (data.percent || 0) + '%';
-                if (progressBar) progressBar.style.width = (data.percent || 0) + '%';
+                if (percentText) percentText.innerText = lastImportPercent + '%';
+                if (progressBar) progressBar.style.width = lastImportPercent + '%';
 
                 if (!pollInterval) {
                     pollInterval = setInterval(checkImportStatus, 2000);
@@ -4561,6 +4569,9 @@
                 clearInterval(pollInterval);
                 pollInterval = null;
             }
+        })
+        .finally(() => {
+            isImportPollInFlight = false;
         });
     }
 
@@ -4598,6 +4609,7 @@
         const queueContainer = document.getElementById('gdriveAnimQueue');
 
         // Immediately show clean 0% progress UI
+        lastImportPercent = 0;
         if (container) container.style.display = 'block';
         if (statusText) {
             statusText.innerText = '⚡ Connecting to Google Drive...';
