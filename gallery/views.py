@@ -97,16 +97,47 @@ def user_register(request):
 def recalculate_user_storage(user):
     if not user or not hasattr(user, 'profile') or not user.profile:
         return 0.0
-    user_images = GalleryImage.objects.filter(event__owner=user)
-    total_bytes = 0
-    for img in user_images:
+    total_bytes = None
+    use_s3 = getattr(settings, 'USE_S3', False) and getattr(settings, 'AWS_STORAGE_BUCKET_NAME', None)
+    if use_s3:
+        # On S3, reading img.file.size does one HEAD request per file (2 per photo).
+        # Listing the event/thumbnail prefixes once is far faster for large libraries.
         try:
-            if img.file and hasattr(img.file, 'size'):
-                total_bytes += img.file.size
-            if img.thumbnail and hasattr(img.thumbnail, 'size'):
-                total_bytes += img.thumbnail.size
+            import boto3
+            s3_client = boto3.client(
+                's3',
+                aws_access_key_id=getattr(settings, 'AWS_ACCESS_KEY_ID', None),
+                aws_secret_access_key=getattr(settings, 'AWS_SECRET_ACCESS_KEY', None),
+                region_name=getattr(settings, 'AWS_S3_REGION_NAME', 'us-east-1'),
+            )
+            bucket = settings.AWS_STORAGE_BUCKET_NAME
+            location = (getattr(settings, 'AWS_LOCATION', '') or '').strip('/')
+            total_bytes = 0
+            for prefix in (f"events/{user.username}/", f"thumbnails/{user.username}/"):
+                full_prefix = f"{location}/{prefix}" if location else prefix
+                token = None
+                while True:
+                    kwargs = {'Bucket': bucket, 'Prefix': full_prefix}
+                    if token:
+                        kwargs['ContinuationToken'] = token
+                    resp = s3_client.list_objects_v2(**kwargs)
+                    total_bytes += sum(obj.get('Size', 0) for obj in resp.get('Contents', []))
+                    if not resp.get('IsTruncated'):
+                        break
+                    token = resp.get('NextContinuationToken')
         except Exception:
-            pass
+            total_bytes = None
+    if total_bytes is None:
+        total_bytes = 0
+        user_images = GalleryImage.objects.filter(event__owner=user)
+        for img in user_images:
+            try:
+                if img.file and hasattr(img.file, 'size'):
+                    total_bytes += img.file.size
+                if img.thumbnail and hasattr(img.thumbnail, 'size'):
+                    total_bytes += img.thumbnail.size
+            except Exception:
+                pass
     actual_mb = total_bytes / (1024 * 1024)
     user.profile.used_storage_mb = actual_mb
     user.profile.save()
@@ -1129,10 +1160,8 @@ def delete_event(request, slug):
     storage_keys = collect_event_storage_keys(event)
     fast_delete_gallery_images(image_ids)
     event.delete()
-    delete_storage_keys_async(storage_keys)
+    delete_storage_keys_async(storage_keys, recalc_user_ids=[owner.id] if owner else None)
     purge_renders_async(image_ids)
-    if owner:
-        recalculate_user_storage(owner)
     return redirect('gallery:dashboard')
 
 @login_required
@@ -1573,18 +1602,12 @@ def delete_image(request, image_id):
     event = gallery_image.event
     owner = event.owner if event else None
 
-    if gallery_image.file:
-        try:
-            gallery_image.file.delete(save=False)
-        except Exception:
-            pass
-            
-    if gallery_image.thumbnail:
-        try:
-            gallery_image.thumbnail.delete(save=False)
-        except Exception:
-            pass
-        
+    storage_keys = []
+    if gallery_image.file and gallery_image.file.name:
+        storage_keys.append(gallery_image.file.name)
+    if gallery_image.thumbnail and gallery_image.thumbnail.name:
+        storage_keys.append(gallery_image.thumbnail.name)
+
     gallery_image.delete()
 
     if event:
@@ -1597,8 +1620,9 @@ def delete_image(request, image_id):
             if os.path.exists(sorted_base_dir):
                 shutil.rmtree(sorted_base_dir, ignore_errors=True)
 
-    if owner:
-        recalculate_user_storage(owner)
+    if storage_keys or owner:
+        from .storage_cleanup import delete_storage_keys_async
+        delete_storage_keys_async(storage_keys, recalc_user_ids=[owner.id] if owner else None)
     return JsonResponse({'success': True, 'message': 'Image deleted successfully.'})
 
 @login_required
@@ -1678,8 +1702,8 @@ def bulk_delete_images(request):
         if deleted_ids:
             fast_delete_gallery_images(deleted_ids)
 
-        # Batch delete S3/disk files + render cache in background
-        delete_storage_keys_async(storage_keys)
+        # Batch delete S3/disk files + render cache + recalculate storage sequentially in background
+        delete_storage_keys_async(storage_keys, recalc_user_ids=[o.id for o in owners])
         purge_renders_async(deleted_ids)
 
         # Invalidate cluster cache and clean empty sorted folders for affected events
@@ -1692,9 +1716,6 @@ def bulk_delete_images(request):
                 sorted_base_dir = os.path.join(settings.MEDIA_ROOT, 'sorted', f"{safe_event_name}_{event.id}")
                 if os.path.exists(sorted_base_dir):
                     shutil.rmtree(sorted_base_dir, ignore_errors=True)
-
-        for owner in owners:
-            recalculate_user_storage(owner)
 
         return JsonResponse({
             'success': True,

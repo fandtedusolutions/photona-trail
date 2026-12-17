@@ -132,19 +132,84 @@ def purge_renders_async(image_ids: list[int]):
     t.start()
 
 
-def delete_storage_keys_async(keys: list[str]):
+def recalculate_user_storage_async(user_id: int):
     """
-    Delete S3/disk keys in a background thread using 1,000-key S3 batches,
-    keeping web requests (<200ms) and Celery AI workers 100% unblocked.
+    Recalculate a user's used storage in a background thread so delete
+    endpoints return immediately instead of blocking on storage calls.
     """
-    if not keys:
+    if not user_id:
         return
+
+    def _run():
+        from django.contrib.auth.models import User
+        from django.db import close_old_connections
+
+        close_old_connections()
+        try:
+            user = User.objects.filter(pk=user_id).select_related("profile").first()
+            if user:
+                from .views import recalculate_user_storage
+
+                recalculate_user_storage(user)
+        except Exception:
+            logger.exception(
+                "[StorageCleanup] Storage recalculation failed for user %s", user_id
+            )
+        finally:
+            close_old_connections()
+
     if "test" in sys.argv:
-        _delete_keys_sync(keys)
+        _run()
         return
     t = threading.Thread(
-        target=_delete_keys_sync,
-        args=(keys,),
+        target=_run, daemon=True, name="Photona_StorageRecalc"
+    )
+    t.start()
+
+
+def _recalculate_users_sync(user_ids: list[int]):
+    if not user_ids:
+        return
+    from django.contrib.auth.models import User
+    from django.db import close_old_connections
+
+    close_old_connections()
+    try:
+        from .views import recalculate_user_storage
+
+        for uid in dict.fromkeys(uid for uid in user_ids if uid):
+            user = User.objects.filter(pk=uid).select_related("profile").first()
+            if user:
+                recalculate_user_storage(user)
+    except Exception:
+        logger.exception(
+            "[StorageCleanup] Storage recalculation failed for users %s", user_ids
+        )
+    finally:
+        close_old_connections()
+
+
+def delete_storage_keys_async(keys: list[str], recalc_user_ids: list[int] = None):
+    """
+    Delete S3/disk keys in a background thread using 1,000-key S3 batches,
+    then recalculate user storage in the same thread (no race condition),
+    keeping web requests (<200ms) and Celery AI workers 100% unblocked.
+    """
+    user_ids = [uid for uid in (recalc_user_ids or []) if uid]
+    if not keys and not user_ids:
+        return
+
+    def _run():
+        if keys:
+            _delete_keys_sync(keys)
+        if user_ids:
+            _recalculate_users_sync(user_ids)
+
+    if "test" in sys.argv:
+        _run()
+        return
+    t = threading.Thread(
+        target=_run,
         daemon=False,
         name="Photona_Storage_BatchDelete",
     )
