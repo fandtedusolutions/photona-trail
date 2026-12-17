@@ -1118,11 +1118,19 @@ def delete_event(request, slug):
         event = get_object_or_404(Event, slug=slug, owner=request.user)
 
     owner = event.owner
-    from .storage_cleanup import collect_event_storage_keys, delete_storage_keys_async
+    from .storage_cleanup import (
+        collect_event_storage_keys,
+        delete_storage_keys_async,
+        fast_delete_gallery_images,
+        purge_renders_async,
+    )
 
+    image_ids = list(event.images.values_list('id', flat=True))
     storage_keys = collect_event_storage_keys(event)
+    fast_delete_gallery_images(image_ids)
     event.delete()
     delete_storage_keys_async(storage_keys)
+    purge_renders_async(image_ids)
     if owner:
         recalculate_user_storage(owner)
     return redirect('gallery:dashboard')
@@ -1661,13 +1669,18 @@ def bulk_delete_images(request):
 
             deleted_ids.append(img.id)
 
-        # Fast atomic bulk delete from database (1 query)
+        # Fast SQL chunked delete from database (bypasses 20k synchronous post_delete signals)
+        from .storage_cleanup import (
+            delete_storage_keys_async,
+            fast_delete_gallery_images,
+            purge_renders_async,
+        )
         if deleted_ids:
-            GalleryImage.objects.filter(id__in=deleted_ids).delete()
+            fast_delete_gallery_images(deleted_ids)
 
-        # Batch delete S3/disk files in background (1,000 keys/call)
-        from .storage_cleanup import delete_storage_keys_async
+        # Batch delete S3/disk files + render cache in background
         delete_storage_keys_async(storage_keys)
+        purge_renders_async(deleted_ids)
 
         # Invalidate cluster cache and clean empty sorted folders for affected events
         from django.core.cache import cache

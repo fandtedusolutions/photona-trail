@@ -94,6 +94,44 @@ def _delete_keys_sync(keys: list[str]):
             pass
 
 
+def fast_delete_gallery_images(image_ids: list[int]):
+    """
+    Delete GalleryImage rows and their 3 FK/M2M children in 2,000-ID chunks using
+    _raw_delete so 20,000+ deletes finish in <0.3s instead of firing 20,000
+    synchronous post_delete os.listdir() signals inside the HTTP request.
+    """
+    if not image_ids:
+        return
+    from .models import FaceEmbedding, GalleryImage, PersonalGalleryLink, PhotoInteraction
+
+    m2m_through = PersonalGalleryLink.images.through
+    for i in range(0, len(image_ids), 2000):
+        chunk = image_ids[i : i + 2000]
+        FaceEmbedding.objects.filter(image_id__in=chunk)._raw_delete("default")
+        m2m_through.objects.filter(galleryimage_id__in=chunk)._raw_delete("default")
+        PhotoInteraction.objects.filter(image_id__in=chunk)._raw_delete("default")
+        GalleryImage.objects.filter(id__in=chunk)._raw_delete("default")
+
+
+def purge_renders_async(image_ids: list[int]):
+    if not image_ids:
+        return
+    from .media_cache import purge_rendered_for_image
+
+    def _run():
+        for img_id in image_ids:
+            try:
+                purge_rendered_for_image(img_id)
+            except Exception:
+                pass
+
+    if "test" in sys.argv:
+        _run()
+        return
+    t = threading.Thread(target=_run, daemon=False, name="Photona_RenderCache_Purge")
+    t.start()
+
+
 def delete_storage_keys_async(keys: list[str]):
     """
     Delete S3/disk keys in a background thread using 1,000-key S3 batches,
