@@ -1,21 +1,19 @@
 import logging
 import sys
 import threading
+from django.conf import settings
 from django.core.files.storage import default_storage
 
 logger = logging.getLogger(__name__)
-
-
-_ALLOWED_PREFIXES = ("events/", "thumbnails/", "covers/", "watermarks/")
 
 
 def _is_safe_storage_key(key: str) -> bool:
     if not key or not isinstance(key, str):
         return False
     clean = key.strip().lstrip("/")
-    if not clean or clean.endswith("/") or ".." in clean:
+    if not clean or clean.endswith("/") or ".." in clean or "/" not in clean:
         return False
-    return clean.startswith(_ALLOWED_PREFIXES)
+    return True
 
 
 def collect_event_storage_keys(event) -> list[str]:
@@ -31,10 +29,10 @@ def collect_event_storage_keys(event) -> list[str]:
             seen.add(k)
             keys.append(k)
 
-    if getattr(event, "thumbnail", None) and event.thumbnail.name:
-        _add(event.thumbnail.name)
-    if getattr(event, "watermark_image", None) and event.watermark_image.name:
-        _add(event.watermark_image.name)
+    for attr in ("cover_image", "thumbnail", "watermark_image"):
+        field = getattr(event, attr, None)
+        if field and getattr(field, "name", None):
+            _add(field.name)
 
     for file_name, thumb_name in (
         event.images.values_list("file", "thumbnail").iterator(chunk_size=1000)
@@ -45,34 +43,47 @@ def collect_event_storage_keys(event) -> list[str]:
 
 
 def _delete_keys_sync(keys: list[str]):
-    safe_keys = [k for k in dict.fromkeys(keys or []) if _is_safe_storage_key(k)]
+    safe_keys = [k.strip().lstrip("/") for k in dict.fromkeys(keys or []) if _is_safe_storage_key(k)]
     if not safe_keys:
         return
 
-    # Check if default_storage is S3Boto3Storage (django-storages)
-    is_s3 = hasattr(default_storage, "bucket_name") and hasattr(default_storage, "connection")
-    if is_s3:
+    use_s3 = getattr(settings, "USE_S3", False) and getattr(settings, "AWS_STORAGE_BUCKET_NAME", None)
+    if use_s3:
         try:
-            s3_client = default_storage.connection.meta.client
-            bucket_name = default_storage.bucket_name
-            location = (getattr(default_storage, "location", "") or "").strip("/")
+            import boto3
 
+            s3_client = boto3.client(
+                "s3",
+                aws_access_key_id=getattr(settings, "AWS_ACCESS_KEY_ID", None),
+                aws_secret_access_key=getattr(settings, "AWS_SECRET_ACCESS_KEY", None),
+                region_name=getattr(settings, "AWS_S3_REGION_NAME", "us-east-1"),
+            )
+            bucket_name = settings.AWS_STORAGE_BUCKET_NAME
+            location = (getattr(settings, "AWS_LOCATION", "") or "").strip("/")
+
+            deleted_total = 0
             for i in range(0, len(safe_keys), 1000):
                 batch = safe_keys[i : i + 1000]
-                objects = []
-                for k in batch:
-                    clean_k = k.lstrip("/")
-                    full_k = f"{location}/{clean_k}" if location else clean_k
-                    objects.append({"Key": full_k})
-                if objects:
-                    s3_client.delete_objects(
-                        Bucket=bucket_name,
-                        Delete={"Objects": objects, "Quiet": True},
-                    )
-            logger.info("[StorageCleanup] Batch-deleted %d S3 objects.", len(safe_keys))
+                objects = [
+                    {"Key": f"{location}/{k}" if location else k}
+                    for k in batch
+                ]
+                resp = s3_client.delete_objects(
+                    Bucket=bucket_name,
+                    Delete={"Objects": objects, "Quiet": True},
+                )
+                errors = resp.get("Errors") or []
+                if errors:
+                    print(f"[StorageCleanup] S3 delete_objects errors: {errors[:5]}", flush=True)
+                    logger.error("[StorageCleanup] S3 delete_objects errors: %s", errors[:5])
+                deleted_total += len(batch) - len(errors)
+
+            print(f"[StorageCleanup] Batch-deleted {deleted_total}/{len(safe_keys)} S3 objects.", flush=True)
+            logger.info("[StorageCleanup] Batch-deleted %d/%d S3 objects.", deleted_total, len(safe_keys))
             return
         except Exception as e:
-            logger.warning("[StorageCleanup] S3 batch delete fallback: %s", e)
+            print(f"[StorageCleanup] S3 batch delete failed: {e}", flush=True)
+            logger.exception("[StorageCleanup] S3 batch delete failed: %s", e)
 
     # Local FileSystemStorage (or fallback)
     for k in safe_keys:
@@ -85,7 +96,7 @@ def _delete_keys_sync(keys: list[str]):
 
 def delete_storage_keys_async(keys: list[str]):
     """
-    Delete S3/disk keys in a lightweight daemon thread using 1,000-key S3 batches,
+    Delete S3/disk keys in a background thread using 1,000-key S3 batches,
     keeping web requests (<200ms) and Celery AI workers 100% unblocked.
     """
     if not keys:
@@ -96,7 +107,7 @@ def delete_storage_keys_async(keys: list[str]):
     t = threading.Thread(
         target=_delete_keys_sync,
         args=(keys,),
-        daemon=True,
+        daemon=False,
         name="Photona_Storage_BatchDelete",
     )
     t.start()

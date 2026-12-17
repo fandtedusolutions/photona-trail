@@ -1643,7 +1643,7 @@ def bulk_delete_images(request):
         deleted_ids = []
         affected_events = set()
         owners = set()
-        files_to_remove = []
+        storage_keys = []
 
         for img in images_to_delete:
             if not request.user.is_superuser and img.event and img.event.owner != request.user:
@@ -1654,16 +1654,10 @@ def bulk_delete_images(request):
                 if img.event.owner:
                     owners.add(img.event.owner)
 
-            if img.file:
-                try:
-                    files_to_remove.append(img.file.path)
-                except Exception:
-                    pass
-            if img.thumbnail:
-                try:
-                    files_to_remove.append(img.thumbnail.path)
-                except Exception:
-                    pass
+            if img.file and img.file.name:
+                storage_keys.append(img.file.name)
+            if img.thumbnail and img.thumbnail.name:
+                storage_keys.append(img.thumbnail.name)
 
             deleted_ids.append(img.id)
 
@@ -1671,13 +1665,9 @@ def bulk_delete_images(request):
         if deleted_ids:
             GalleryImage.objects.filter(id__in=deleted_ids).delete()
 
-        # Delete physical files on disk
-        for fpath in files_to_remove:
-            try:
-                if os.path.exists(fpath):
-                    os.remove(fpath)
-            except Exception:
-                pass
+        # Batch delete S3/disk files in background (1,000 keys/call)
+        from .storage_cleanup import delete_storage_keys_async
+        delete_storage_keys_async(storage_keys)
 
         # Invalidate cluster cache and clean empty sorted folders for affected events
         from django.core.cache import cache
