@@ -1118,18 +1118,11 @@ def delete_event(request, slug):
         event = get_object_or_404(Event, slug=slug, owner=request.user)
 
     owner = event.owner
-    for img in event.images.all():
-        if img.file:
-            try:
-                img.file.delete(save=False)
-            except Exception:
-                pass
-        if img.thumbnail:
-            try:
-                img.thumbnail.delete(save=False)
-            except Exception:
-                pass
+    from .storage_cleanup import collect_event_storage_keys, delete_storage_keys_async
+
+    storage_keys = collect_event_storage_keys(event)
     event.delete()
+    delete_storage_keys_async(storage_keys)
     if owner:
         recalculate_user_storage(owner)
     return redirect('gallery:dashboard')
