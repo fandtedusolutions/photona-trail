@@ -2391,51 +2391,96 @@ def delete_face_group(request, slug):
 from io import BytesIO
 from django.http import HttpResponse
 
+def _open_image_payload_for_zip(img, event=None):
+    """
+    Returns either a file-like object (streamed directly from disk/S3 in 256 KB
+    chunks) or processed bytes (when presets/crop/watermark must be applied).
+    """
+    if not img or not img.file:
+        return None
+
+    evt = event or img.event
+    needs_preset = bool(img.preset_name or img.preset_settings)
+    needs_wm = bool(evt and evt.watermark_enabled)
+
+    # 1. If rendered cache already exists for processed/watermarked photo, stream it directly
+    if needs_preset or needs_wm:
+        try:
+            from .media_cache import rendered_cache_path
+            wm_config = evt.get_watermark_config() if needs_wm else None
+            cached = rendered_cache_path(img, 'processed', wm_config)
+            if cached and os.path.exists(cached):
+                return open(cached, 'rb')
+        except Exception:
+            pass
+
+    # 2. If no image transformation is needed, return a streamable file handle directly
+    if not needs_preset and not needs_wm:
+        try:
+            _path = img.file.path
+            if os.path.exists(_path):
+                return open(_path, 'rb')
+        except (NotImplementedError, AttributeError):
+            pass
+        try:
+            return img.file.open('rb')
+        except Exception as e:
+            print(f"[ZipStream] Error opening image {img.id} from storage: {e}")
+            return None
+
+    # 3. Transformation needed and not cached: read, transform, return bytes
+    content = None
+    try:
+        try:
+            _path = img.file.path
+            if os.path.exists(_path):
+                with open(_path, 'rb') as f:
+                    content = f.read()
+        except (NotImplementedError, AttributeError):
+            pass
+
+        if content is None:
+            with img.file.open('rb') as f:
+                content = f.read()
+    except Exception as e:
+        print(f"[ZipStream] Error reading image {img.id} from storage: {e}")
+        return None
+
+    if not content:
+        return None
+    if needs_preset:
+        content = apply_preset_and_crop_to_image(content, img.preset_name, img.preset_settings)
+    if needs_wm:
+        content = apply_watermark_to_image(content, evt)
+    return content
+
+
 @login_required
 def download_event_zip(request, slug):
     if request.user.is_superuser:
         event = get_object_or_404(Event, slug=slug)
     else:
         event = get_object_or_404(Event, slug=slug, owner=request.user)
-        
-    images = event.images.all()
-    if not images:
+
+    images_qs = event.images.only('id', 'filename', 'file', 'preset_name', 'preset_settings', 'event_id')
+    if not images_qs.exists():
         return redirect('gallery:event_detail', slug=slug)
-        
-    zip_buffer = BytesIO()
-    with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
-        import urllib.request
-        for img in images:
-            if img.file:
-                name_only, ext = os.path.splitext(img.filename)
-                zip_filename = f"{name_only}_{event.slug}{ext}"
-                content = None
-                try:
-                    try:
-                        _path = img.file.path
-                        if os.path.exists(_path):
-                            with open(_path, 'rb') as f:
-                                content = f.read()
-                    except (NotImplementedError, AttributeError):
-                        pass
-                        
-                    if content is None:
-                        with img.file.open('rb') as f:
-                            content = f.read()
-                except Exception as e:
-                    print(f"Error reading image from storage: {e}")
-                        
-                if content:
-                    if event.watermark_enabled:
-                        content = apply_watermark_to_image(content, event)
-                    zip_file.writestr(zip_filename, content)
-                
-    zip_buffer.seek(0)
+
+    from .zip_stream import build_streaming_zip_response
+
+    def _entries():
+        for img in images_qs.iterator(chunk_size=100):
+            if not img.file:
+                continue
+            name_only, ext = os.path.splitext(img.filename)
+            archive_name = f"{name_only}_{event.slug}{ext}"
+            payload = _open_image_payload_for_zip(img, event=event)
+            if payload is not None:
+                yield archive_name, payload
+
     evt_slug = slugify(event.name) if event.name else event.slug
     zip_filename = f"{evt_slug}_photos.zip"
-    response = HttpResponse(zip_buffer.read(), content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="{zip_filename}"'
-    return response
+    return build_streaming_zip_response(_entries(), zip_filename)
 
 def download_single_image(request, image_id):
     img = get_object_or_404(GalleryImage, id=image_id)
@@ -2514,100 +2559,103 @@ def download_images_zip(request):
     if not image_ids:
         return redirect('gallery:dashboard')
 
-    zip_buffer = BytesIO()
-    file_added = False
-    added_events = set()
-    with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
-        for img_id in image_ids:
-            try:
-                img = GalleryImage.objects.select_related('event').get(id=img_id)
-                
-                is_authorized = False
-                if hasattr(request, 'user') and request.user.is_authenticated:
-                    if request.user.is_superuser or (img.event and img.event.owner == request.user):
-                        is_authorized = True
-                
-                if token and not is_authorized and img.event:
-                    share_link = EventShareLink.objects.filter(token=token, event=img.event).first()
-                    if share_link and share_link.is_accessible:
-                        is_authorized = True
-                    else:
-                        p_link = PersonalGalleryLink.objects.filter(token=token, event=img.event).first()
-                        if p_link and p_link.is_accessible and p_link.images.filter(id=img.id).exists():
-                            is_authorized = True
-                        
-                if not is_authorized:
-                    continue
+    # Pre-resolve token authorization once (eliminates N+1 queries inside the image loop)
+    share_link_obj = None
+    personal_link_obj = None
+    personal_link_image_ids = None
+    if token:
+        sl = EventShareLink.objects.select_related('event').filter(token=token).first()
+        if sl and sl.is_accessible:
+            has_session = hasattr(request, 'session')
+            if sl.password and (not has_session or not request.session.get(f'share_auth_{sl.token}')):
+                return HttpResponseForbidden("Password required for share link.")
+            share_link_obj = sl
+        else:
+            pl = PersonalGalleryLink.objects.select_related('event').filter(token=token).first()
+            if pl and pl.is_accessible:
+                personal_link_obj = pl
+                personal_link_image_ids = set(pl.images.values_list('id', flat=True))
 
-                if img.file:
-                    name_only, ext = os.path.splitext(img.filename)
-                    evt_tag = slugify(img.event.name) if (img.event and img.event.name) else (img.event.slug if img.event else 'photo')
-                    zip_filename = f"{name_only}_{evt_tag}{ext}"
-                    content = None
-                    try:
-                        try:
-                            _path = img.file.path
-                            if os.path.exists(_path):
-                                with open(_path, 'rb') as f:
-                                    content = f.read()
-                        except (NotImplementedError, AttributeError):
-                            pass
-                            
-                        if content is None:
-                            with img.file.open('rb') as f:
-                                content = f.read()
-                    except Exception as e:
-                        print(f"Error fetching zip image file: {e}")
+    # Build authorized queryset in one DB query
+    from django.db.models import Q
+    user_authed = hasattr(request, 'user') and request.user.is_authenticated
+    is_super = user_authed and request.user.is_superuser
 
-                    if content:
-                        if img.preset_name or img.preset_settings:
-                            content = apply_preset_and_crop_to_image(content, img.preset_name, img.preset_settings)
-                        if img.event and img.event.watermark_enabled:
-                            content = apply_watermark_to_image(content, img.event)
-                        zip_file.writestr(zip_filename, content)
-                        file_added = True
-                        if img.event:
-                            added_events.add(img.event)
-                        try:
-                            sid = request.COOKIES.get('photona_sid')
-                            sess = VisitorSession.objects.filter(session_id=sid).first() if sid else None
-                            PhotoInteraction.objects.create(
-                                image=img,
-                                event=img.event,
-                                session=sess,
-                                action='download',
-                                dwell_seconds=1
-                            )
-                        except Exception:
-                            pass
-            except GalleryImage.DoesNotExist:
-                continue
+    auth_q = Q(pk__in=[])
+    if is_super:
+        auth_q = Q()
+    else:
+        if user_authed:
+            auth_q |= Q(event__owner=request.user)
+        if share_link_obj:
+            auth_q |= Q(event_id=share_link_obj.event_id)
+        if personal_link_obj and personal_link_image_ids:
+            auth_q |= Q(event_id=personal_link_obj.event_id, id__in=personal_link_image_ids)
 
-    if not file_added:
+    authorized_qs = (
+        GalleryImage.objects.filter(id__in=image_ids)
+        .filter(auth_q)
+        .select_related('event')
+        .only('id', 'filename', 'file', 'preset_name', 'preset_settings', 'event__id', 'event__name', 'event__slug', 'event__watermark_enabled')
+    )
+
+    if not authorized_qs.exists():
         return HttpResponseForbidden("Unauthorized or no valid images selected.")
 
-    if len(added_events) == 1:
-        evt = list(added_events)[0]
-        if token:
-            link_obj = EventShareLink.objects.filter(token=token).first()
-            if link_obj and link_obj.person_label:
-                person_tag = slugify(link_obj.person_label)
-                download_zip_name = f"{person_tag}_photos.zip"
-            else:
-                evt_slug = slugify(evt.name) if evt.name else evt.slug
-                download_zip_name = f"{evt_slug}_photos.zip"
-        else:
+    # Determine ZIP filename from distinct event(s)
+    event_ids = list(authorized_qs.values_list('event_id', flat=True).distinct()[:2])
+    if len(event_ids) == 1 and event_ids[0]:
+        evt = Event.objects.filter(id=event_ids[0]).only('name', 'slug').first()
+        if share_link_obj and share_link_obj.person_label:
+            download_zip_name = f"{slugify(share_link_obj.person_label)}_photos.zip"
+        elif evt:
             evt_slug = slugify(evt.name) if evt.name else evt.slug
             download_zip_name = f"{evt_slug}_photos.zip"
-    elif len(added_events) > 1:
+        else:
+            download_zip_name = "photona_photos.zip"
+    elif len(event_ids) > 1:
         download_zip_name = "photona_multiple_events_photos.zip"
     else:
         download_zip_name = "photona_photos.zip"
 
-    zip_buffer.seek(0)
-    response = HttpResponse(zip_buffer.getvalue(), content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="{download_zip_name}"'
-    return response
+    sid = request.COOKIES.get('photona_sid')
+    sess = VisitorSession.objects.filter(session_id=sid).first() if sid else None
+
+    from .zip_stream import build_streaming_zip_response
+
+    def _entries():
+        interactions_batch = []
+        for img in authorized_qs.iterator(chunk_size=100):
+            if not img.file:
+                continue
+            name_only, ext = os.path.splitext(img.filename)
+            evt_tag = slugify(img.event.name) if (img.event and img.event.name) else (img.event.slug if img.event else 'photo')
+            archive_name = f"{name_only}_{evt_tag}{ext}"
+            payload = _open_image_payload_for_zip(img, event=img.event)
+            if payload is not None:
+                yield archive_name, payload
+                interactions_batch.append(
+                    PhotoInteraction(
+                        image=img,
+                        event=img.event,
+                        session=sess,
+                        action='download',
+                        dwell_seconds=1,
+                    )
+                )
+                if len(interactions_batch) >= 50:
+                    try:
+                        PhotoInteraction.objects.bulk_create(interactions_batch, ignore_conflicts=True)
+                    except Exception:
+                        pass
+                    interactions_batch = []
+        if interactions_batch:
+            try:
+                PhotoInteraction.objects.bulk_create(interactions_batch, ignore_conflicts=True)
+            except Exception:
+                pass
+
+    return build_streaming_zip_response(_entries(), download_zip_name)
 
 
 # -------------------------------------------------------------
@@ -3080,54 +3128,26 @@ def download_personal_gallery_zip(request, token):
         return HttpResponseForbidden("This personal gallery has expired.")
 
     event = personal_link.event
-    images = personal_link.images.select_related('event').all()
-    if not images:
+    images_qs = personal_link.images.only('id', 'filename', 'file', 'preset_name', 'preset_settings', 'event_id')
+    if not images_qs.exists():
         return redirect('gallery:personal_gallery', token=token)
 
-    import zipfile
-    from io import BytesIO
-    zip_buffer = BytesIO()
+    from .zip_stream import build_streaming_zip_response
 
-    with zipfile.ZipFile(zip_buffer, 'w') as zip_file:
-        for img in images:
+    def _entries():
+        for img in images_qs.iterator(chunk_size=100):
             try:
-                content = None
-                # Check for rendered version with watermark/presets
-                if img.preset_name or img.preset_settings or (event and event.watermark_enabled):
-                    from .media_cache import rendered_cache_path
-                    apply_wm = bool(event and event.watermark_enabled)
-                    wm_config = event.get_watermark_config() if apply_wm else None
-                    cached = rendered_cache_path(img, 'processed', wm_config)
-                    if os.path.exists(cached):
-                        with open(cached, 'rb') as f:
-                            content = f.read()
-
-                if content is None:
-                    try:
-                        _p = getattr(img.file, 'path', None)
-                        if _p and os.path.exists(_p):
-                            with open(_p, 'rb') as f:
-                                content = f.read()
-                    except Exception:
-                        pass
-
-                if content is None:
-                    with img.file.open('rb') as f:
-                        content = f.read()
-
-                if content:
+                payload = _open_image_payload_for_zip(img, event=event)
+                if payload is not None:
                     name_only, ext = os.path.splitext(img.filename)
                     out_name = f"{name_only}_{event.slug}{ext}"
-                    zip_file.writestr(out_name, content)
+                    yield out_name, payload
             except Exception as ze:
-                print(f"Error zipping image {img.id}: {ze}")
+                print(f"[ZipStream] Error zipping personal image {img.id}: {ze}")
 
-    zip_buffer.seek(0)
     searcher_safe = slugify(personal_link.searcher_name or 'my')
     zip_filename = f"{searcher_safe}_{event.slug}_photos.zip"
-    response = FileResponse(zip_buffer, content_type='application/zip')
-    response['Content-Disposition'] = f'attachment; filename="{zip_filename}"'
-    return response
+    return build_streaming_zip_response(_entries(), zip_filename)
 
 
 @require_POST
