@@ -1159,6 +1159,9 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
             counter_lock = threading.Lock()
             storage_exceeded_event = threading.Event()
             fatal_error = [None]
+            existing_filenames = set(
+                GalleryImage.objects.filter(event_id=event_id).values_list('filename', flat=True)
+            ) if event_id else set()
 
             def _record_progress(new_photo_payload=None):
                 pct = int((processed_counter[0] / total_files) * 100) if total_files > 0 else 0
@@ -1195,6 +1198,16 @@ def download_and_index_gdrive_link(url, event_id=None, job_id=None, jobs_dict=No
 
                     fid = item['id']
                     fname = item.get('name') or f"{fid}.jpg"
+
+                    # Resume-friendly: skip files already imported into this event (no duplicates!)
+                    if fname in existing_filenames and not fname.lower().endswith('.zip'):
+                        with counter_lock:
+                            total_indexed[0] += 1
+                            processed_counter[0] += 1
+                            if processed_counter[0] % 10 == 0 or processed_counter[0] == total_files:
+                                _record_progress()
+                        return None
+
                     tmp_file_path = os.path.join(temp_dir, f"{fid}_{uuid.uuid4().hex[:4]}.tmp")
 
                     success = download_gdrive_file(fid, tmp_file_path, api_key=api_key)

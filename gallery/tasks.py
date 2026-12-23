@@ -382,31 +382,67 @@ def process_zip_upload_task(temp_zip_path, event_id=None, job_id=None):
                 pass
 
 @shared_task
-def process_gdrive_import_task(url, event_id=None):
+def process_gdrive_import_task(url, event_id=None, job_id=None):
+    """
+    Celery task for Google Drive folder/file imports.
+    Runs in Celery worker (not Gunicorn threads) so Gunicorn worker recycling
+    or restarts never kill an active import.
+    """
+    from django.db import connection
+    from .job_tracker import update_job, get_job
+    from .utils import download_and_index_gdrive_link
+
+    event = Event.objects.filter(id=event_id).first() if event_id else None
+    target_event_name = event.name if event else f"Event #{event_id}"
+
     try:
-        event = Event.objects.filter(id=event_id).first()
-        if not event or not event.owner:
+        indexed, faces = download_and_index_gdrive_link(url, event_id=event_id, job_id=job_id)
+        print(f"[SUCCESS] Celery Google Drive import finished for '{target_event_name}': {indexed} images, {faces} faces.")
+
+        if job_id and get_job(job_id).get('cancelled'):
             return
-            
-        profile = event.owner.profile
-        
-        # Measure size before
-        size_before = sum([img.file.size for img in event.images.all() if img.file and os.path.exists(img.file.path)])
-        
-        from .utils import download_and_index_gdrive_link
-        download_and_index_gdrive_link(url, event_id=event_id)
-        
-        # Measure size after
-        size_after = sum([img.file.size for img in event.images.all() if img.file and os.path.exists(img.file.path)])
-        diff_mb = (size_after - size_before) / (1024 * 1024)
-        
-        profile.used_storage_mb += diff_mb
-        profile.save()
-        
-        from .clustering import run_clustering_on_upload
-        run_clustering_on_upload(event)
-    except Exception as e:
-        print(f"[ERROR] Celery GDrive import error: {e}")
+
+        if indexed > 0:
+            re_fetched_event = Event.objects.filter(id=event_id).first()
+            if re_fetched_event:
+                if re_fetched_event.images.filter(total_faces=-1).exists():
+                    trigger_event_fair_indexing(re_fetched_event.id)
+                else:
+                    if job_id:
+                        update_job(job_id, {
+                            'current': indexed,
+                            'percent': 99,
+                            'message': f'⚡ All {indexed} photos downloaded! Finalizing AI face albums...'
+                        })
+                    from .clustering import run_clustering_on_upload
+                    run_clustering_on_upload(re_fetched_event)
+
+            if job_id:
+                update_job(job_id, {
+                    'active': False,
+                    'percent': 100,
+                    'message': f'Import finished! ({indexed} photos imported)'
+                })
+        else:
+            if job_id:
+                update_job(job_id, {
+                    'active': False,
+                    'percent': 0,
+                    'message': 'Import error: No new photos could be downloaded. Please verify the link sharing is set to "Anyone with the link can view".'
+                })
+    except Exception as ex:
+        print(f"[ERROR] Celery GDrive import error for '{target_event_name}': {ex}")
+        if job_id:
+            update_job(job_id, {
+                'active': False,
+                'percent': 0,
+                'message': f"Import error: {ex}"
+            })
+    finally:
+        try:
+            connection.close()
+        except Exception:
+            pass
 
 @shared_task
 def send_whatsapp_template_task(phone, name, link_url, template=None, language=None):

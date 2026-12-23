@@ -1738,72 +1738,44 @@ def gdrive_import(request):
         
     event = None
     if event_id:
-        event = Event.objects.filter(id=event_id, owner=request.user).first()
+        if request.user.is_superuser:
+            event = Event.objects.filter(id=event_id).first()
+        else:
+            event = Event.objects.filter(id=event_id, owner=request.user).first()
     if not event:
         event = Event.objects.filter(owner=request.user).first()
         if not event:
             event = Event.objects.create(name="Drive Imports", description="Imported from Google Drive", owner=request.user)
             
-    # Storage Limit Check
-    profile = request.user.profile
-    limit_mb = profile.effective_storage_limit_mb if profile else 0
-    if profile.used_storage_mb >= limit_mb:
-        return JsonResponse({'success': False, 'message': 'Storage limit exceeded. Please upgrade your plan.'})
+    # Storage Limit Check (skip for superusers or unlimited plans)
+    if not request.user.is_superuser:
+        profile = getattr(request.user, 'profile', None)
+        limit_mb = profile.effective_storage_limit_mb if profile else 0
+        if profile and limit_mb > 0 and profile.used_storage_mb >= limit_mb:
+            return JsonResponse({'success': False, 'message': 'Storage limit exceeded. Please upgrade your plan.'})
         
     try:
-        import threading
-        from .utils import download_and_index_gdrive_link
-        
         target_event_id = event.id
-        target_event_name = event.name
         job_id = f"import_{event.id}"
         reset_job(job_id)
-        
-        def run_import():
-            from django.db import connection
-            try:
-                indexed, faces = download_and_index_gdrive_link(url, event_id=target_event_id, job_id=job_id)
-                print(f"[SUCCESS] Google Drive import finished for '{target_event_name}': {indexed} images, {faces} faces indexed.")
-                
-                if indexed > 0:
-                    re_fetched_event = Event.objects.filter(id=target_event_id).first()
-                    if re_fetched_event and not re_fetched_event.images.filter(total_faces=-1).exists():
-                        update_job(job_id, {
-                            'current': indexed,
-                            'percent': 99,
-                            'message': f'⚡ All {indexed} photos downloaded! Finalizing AI face albums...'
-                        })
-                        from .clustering import run_clustering_on_upload
-                        run_clustering_on_upload(re_fetched_event)
-                        
-                    update_job(job_id, {
-                        'active': False,
-                        'percent': 100,
-                        'message': f'Import finished! ({indexed} photos imported)'
-                    })
-                else:
-                    update_job(job_id, {
-                        'active': False,
-                        'percent': 0,
-                        'message': 'Import error: No photos could be downloaded. Please verify the link sharing is set to "Anyone with the link can view".'
-                    })
-                    
-            except Exception as ex:
-                print(f"[DEBUG] Background GDrive import thread error: {ex}")
-                update_job(job_id, {
-                    'active': False,
-                    'percent': 0,
-                    'message': f"Import error: {ex}"
-                })
-            finally:
-                try:
-                    connection.close()
-                except Exception:
-                    pass
-                
-        thread = threading.Thread(target=run_import)
-        thread.daemon = True
-        thread.start()
+
+        dispatched = False
+        try:
+            from .tasks import process_gdrive_import_task
+            process_gdrive_import_task.delay(url, target_event_id, job_id)
+            dispatched = True
+        except Exception as ce:
+            print(f"[GDrive] Celery dispatch fallback to thread: {ce}")
+
+        if not dispatched:
+            import threading
+            from .tasks import process_gdrive_import_task
+            thread = threading.Thread(
+                target=process_gdrive_import_task,
+                args=(url, target_event_id, job_id),
+                daemon=True,
+            )
+            thread.start()
         
         return JsonResponse({
             'success': True,
@@ -1907,7 +1879,10 @@ def cancel_gdrive_import(request):
     event_id = request.POST.get('event_id')
     slug = request.POST.get('event_slug')
     if slug and not event_id:
-        event = Event.objects.filter(slug=slug, owner=request.user).first()
+        if request.user.is_superuser:
+            event = Event.objects.filter(slug=slug).first()
+        else:
+            event = Event.objects.filter(slug=slug, owner=request.user).first()
         if event:
             event_id = event.id
             
