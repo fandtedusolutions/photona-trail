@@ -1516,7 +1516,16 @@ def search_person(request):
                 raw_wa = f"Here are my photos from {selected_event.name}: {personal_gallery_url}"
                 whatsapp_share_text = quote(raw_wa)
 
-                phone = request.POST.get('phone') or request.POST.get('guest_phone')
+                raw_phone = request.POST.get('phone') or request.POST.get('guest_phone')
+                if raw_phone:
+                    from .whatsapp import combine_country_code_and_phone
+                    phone = combine_country_code_and_phone(
+                        request.POST.get('country_code', '+91'),
+                        raw_phone,
+                        request.POST.get('custom_country_code', ''),
+                    )
+                else:
+                    phone = None
                 if phone:
                     phone_entered = phone
                     from .models import GuestLead
@@ -2882,7 +2891,13 @@ def public_search_person(request, token):
         # 1. Save the Guest Lead
         name = request.POST.get('guest_name')
         age = request.POST.get('guest_age')
-        phone = request.POST.get('guest_phone')
+        raw_phone = request.POST.get('guest_phone')
+        from .whatsapp import combine_country_code_and_phone
+        phone = combine_country_code_and_phone(
+            request.POST.get('country_code', '+91'),
+            raw_phone,
+            request.POST.get('custom_country_code', ''),
+        ) if raw_phone else None
         email = request.POST.get('guest_email', '')
         guest_phone_entered = phone
         

@@ -137,7 +137,10 @@
                 </span>
                 <span style="color: var(--text-muted); font-size: 0.74rem; font-weight: 500;">(Optional)</span>
             </label>
-            <input type="tel" id="searchPhone" name="phone" class="form-input" placeholder="e.g., 9876543210 (WhatsApp Number)" pattern="[0-9]{10}" maxlength="10" style="padding: 0.75rem 1rem; font-size: 0.9rem; border-radius: 10px;">
+            <div style="display: flex; align-items: stretch; gap: 6px; flex-wrap: wrap;">
+                {% include 'gallery/_country_code_select.html' %}
+                <input type="tel" id="searchPhone" name="phone" class="form-input" placeholder="WhatsApp Number (6–15 digits)" pattern="[0-9]{6,15}" maxlength="15" inputmode="numeric" oninput="this.value = this.value.replace(/\D/g, '')" style="flex: 1; min-width: 150px; padding: 0.75rem 1rem; font-size: 0.9rem; border-radius: 10px;">
+            </div>
             <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 5px;">We'll send your personal photos gallery link directly to your WhatsApp.</div>
         </div>
 
@@ -194,16 +197,16 @@
                         {% if whatsapp_enabled %}
                             <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.3); color: #15803d; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;">
                                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
-                                <span>Link sent to your WhatsApp (+{{ phone }})!</span>
+                                <span>Link sent to your WhatsApp (+{{ phone|cut:"+" }})!</span>
                             </div>
                         {% else %}
                             <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(99, 102, 241, 0.12); border: 1px solid rgba(99, 102, 241, 0.3); color: #4338ca; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;" title="Real WhatsApp sending is paused via ENABLE_WHATSAPP_LINK_SEND=False in .env">
-                                <span>🛠️</span> [Dev Mode] WhatsApp delivery simulated for +{{ phone }} (Active in Production)
+                                <span>🛠️</span> [Dev Mode] WhatsApp delivery simulated for +{{ phone|cut:"+" }} (Active in Production)
                             </div>
                         {% endif %}
                     {% elif whatsapp_already_sent and phone %}
                         <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.25); color: #1d4ed8; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;">
-                            <span>💬</span> Link already delivered to (+{{ phone }}) on WhatsApp!
+                            <span>💬</span> Link already delivered to (+{{ phone|cut:"+" }}) on WhatsApp!
                         </div>
                     {% endif %}
                 </div>

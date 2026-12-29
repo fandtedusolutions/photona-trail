@@ -15,13 +15,23 @@ def format_whatsapp_phone(raw_phone):
         '+91 8594045760' -> '918594045760'
         '08594045760'    -> '918594045760'
         '918594045760'   -> '918594045760'
+        '+6591234567'    -> '6591234567'
+        '+971501234567'  -> '971501234567'
     """
     if not raw_phone:
         return None
 
-    digits = re.sub(r'\D', '', str(raw_phone))
+    raw_str = str(raw_phone).strip()
+    has_plus = raw_str.startswith('+')
+
+    digits = re.sub(r'\D', '', raw_str)
     if not digits:
         return None
+
+    # Explicit '+' prefix means international country code is already included;
+    # preserve it as-is even when total digit length happens to be 10 (e.g. +65..., +960...)
+    if has_plus:
+        return digits
 
     # 10-digit Indian standard mobile number -> prepend India code 91
     if len(digits) == 10:
@@ -37,6 +47,33 @@ def format_whatsapp_phone(raw_phone):
 
     # Other lengths (international numbers entered with country code)
     return digits
+
+
+def combine_country_code_and_phone(country_code, raw_phone, custom_country_code=''):
+    """
+    Combines a selected country code (or custom code when 'other') with a local phone number
+    into a '+'-prefixed international phone string.
+    """
+    if not raw_phone:
+        return ''
+
+    raw_str = str(raw_phone).strip()
+    if not raw_str:
+        return ''
+
+    if raw_str.startswith('+'):
+        return raw_str
+
+    local_digits = re.sub(r'\D', '', raw_str).lstrip('0')
+    if not local_digits:
+        return ''
+
+    selected_code = (custom_country_code if country_code == 'other' else country_code) or '+91'
+    code_digits = re.sub(r'\D', '', str(selected_code))
+    if not code_digits:
+        return local_digits
+
+    return f"+{code_digits}{local_digits}"
 
 
 def send_whatsapp_template_message(phone, name, link_url, template=None, language=None):

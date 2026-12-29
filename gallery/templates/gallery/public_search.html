@@ -153,13 +153,36 @@
                 </div>
                 <div>
                     <label class="form-label" for="guest_phone">WhatsApp Number <span style="color: var(--accent-rose);">*</span></label>
-                    <input type="tel" id="guest_phone" name="guest_phone" class="form-input" required placeholder="e.g., 9876543210 (WhatsApp Number)" pattern="[0-9]{10}" maxlength="10" oninput="validatePhone(this)">
-                    <div id="phoneError" style="color: var(--accent-rose); font-size: 0.75rem; margin-top: 4px; display: none;">WhatsApp number must be exactly 10 digits.</div>
+                    <div style="display: flex; align-items: stretch; gap: 6px; flex-wrap: wrap;">
+                        {% include 'gallery/_country_code_select.html' %}
+                        <input type="tel" id="guest_phone" name="guest_phone" class="form-input" required placeholder="WhatsApp Number" pattern="[0-9]{6,15}" maxlength="15" inputmode="numeric" oninput="validatePhone(this)" style="flex: 1; min-width: 130px;">
+                    </div>
+                    <div id="phoneError" style="color: var(--accent-rose); font-size: 0.75rem; margin-top: 4px; display: none;">WhatsApp number must be 10 digits for India (+91).</div>
                     <script>
                         function validatePhone(input) {
                             input.value = input.value.replace(/\D/g, ''); // Allow only digits
                             const errorDiv = document.getElementById('phoneError');
-                            if (input.value.length === 10) {
+                            const form = input.closest('form');
+                            const codeSelect = form ? form.querySelector('.country-code-select') : null;
+                            const customInput = form ? form.querySelector('.custom-country-code-input') : null;
+                            const selectedCode = codeSelect ? codeSelect.value : '+91';
+
+                            if (selectedCode === 'other' && customInput) {
+                                const customVal = customInput.value.replace(/\D/g, '');
+                                if (input.value.length > 0 && customVal.length === 0) {
+                                    customInput.setCustomValidity("Enter country code (e.g. 33).");
+                                } else {
+                                    customInput.setCustomValidity("");
+                                }
+                            }
+
+                            const isIndia = selectedCode === '+91';
+                            const isValid = isIndia ? (input.value.length === 10) : (input.value.length >= 6 && input.value.length <= 15);
+                            const errMsg = isIndia
+                                ? "WhatsApp number must be exactly 10 digits for India (+91)."
+                                : "Enter a valid WhatsApp number (6–15 digits).";
+
+                            if (isValid) {
                                 input.style.borderColor = '#10b981'; // Green
                                 input.style.boxShadow = '0 0 0 3px rgba(16, 185, 129, 0.1)';
                                 errorDiv.style.display = 'none';
@@ -168,8 +191,9 @@
                                 if (input.value.length > 0) {
                                     input.style.borderColor = 'var(--accent-rose)'; // Red
                                     input.style.boxShadow = '0 0 0 3px rgba(225, 29, 72, 0.1)';
+                                    errorDiv.innerText = errMsg;
                                     errorDiv.style.display = 'block';
-                                    input.setCustomValidity("WhatsApp number must be exactly 10 digits.");
+                                    input.setCustomValidity(errMsg);
                                 } else {
                                     input.style.borderColor = '';
                                     input.style.boxShadow = '';
@@ -233,16 +257,16 @@
                     {% if whatsapp_sent and guest_phone %}
                         {% if whatsapp_enabled %}
                             <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(34, 197, 94, 0.12); border: 1px solid rgba(34, 197, 94, 0.3); color: #15803d; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;">
-                                <span>📲</span> Link sent to your WhatsApp (+{{ guest_phone }})!
+                                <span>📲</span> Link sent to your WhatsApp (+{{ guest_phone|cut:"+" }})!
                             </div>
                         {% else %}
                             <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(99, 102, 241, 0.12); border: 1px solid rgba(99, 102, 241, 0.3); color: #4338ca; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;" title="Real WhatsApp sending is paused via ENABLE_WHATSAPP_LINK_SEND=False in .env">
-                                <span>🛠️</span> [Dev Mode] WhatsApp delivery simulated for +{{ guest_phone }} (Active in Production)
+                                <span>🛠️</span> [Dev Mode] WhatsApp delivery simulated for +{{ guest_phone|cut:"+" }} (Active in Production)
                             </div>
                         {% endif %}
                     {% elif whatsapp_already_sent and guest_phone %}
                         <div style="margin-top: 6px; display: inline-flex; align-items: center; gap: 6px; background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.25); color: #1d4ed8; font-size: 0.76rem; font-weight: 700; padding: 3px 10px; border-radius: 12px;">
-                            <span>💬</span> Link already shared with (+{{ guest_phone }}) on WhatsApp!
+                            <span>💬</span> Link already shared with (+{{ guest_phone|cut:"+" }}) on WhatsApp!
                         </div>
                     {% endif %}
                 </div>
